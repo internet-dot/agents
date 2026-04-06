@@ -358,7 +358,7 @@ interface ModelConfigurationProps<
   /** Whether the component is disabled/read-only */
   disabled?: boolean;
   control: Control<TFieldValues, unknown, TTransformedValues>;
-  name: string;
+  name: Path<TFieldValues>;
 }
 
 export function ModelConfiguration<
