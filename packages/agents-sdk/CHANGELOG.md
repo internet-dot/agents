@@ -1,5 +1,11 @@
 # @inkeep/agents-sdk
 
+## 0.65.2
+
+### Patch Changes
+
+- @inkeep/agents-core@0.65.2
+
 ## 0.65.1
 
 ### Patch Changes

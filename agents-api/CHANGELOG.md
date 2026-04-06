@@ -1,5 +1,14 @@
 # @inkeep/agents-api
 
+## 0.65.2
+
+### Patch Changes
+
+- @inkeep/agents-core@0.65.2
+- @inkeep/agents-email@0.65.2
+- @inkeep/agents-mcp@0.65.2
+- @inkeep/agents-work-apps@0.65.2
+
 ## 0.65.1
 
 ### Patch Changes
