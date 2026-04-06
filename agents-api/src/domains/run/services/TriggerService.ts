@@ -614,7 +614,7 @@ export async function dispatchExecution(params: {
     'Trigger execution dispatched and starting execution'
   );
 
-  //Note: This is a best-effor implementation. If use-cases require a large amount of users to be executed, this should be replaced with a queue/workflow-backed design.
+  //Note: This is a best-effort implementation. If use-cases require a large amount of users to be executed, this should be replaced with a queue/workflow-backed design.
   const executionPromise = (async () => {
     if (delayBeforeExecutionMs && delayBeforeExecutionMs > 0) {
       await new Promise((resolve) => setTimeout(resolve, delayBeforeExecutionMs));
