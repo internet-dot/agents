@@ -26,10 +26,12 @@ import {
   getCredentialStoreLookupKeyFromRetrievalParams,
   getFullProjectWithRelationIds,
   getTriggerById,
+  getTriggerUsers,
   getUserProfile,
   getWaitUntil,
   interpolateTemplate,
   JsonTransformer,
+  maxScheduledTriggerDispatchDelayMs,
   setActiveAgentForConversation,
   updateTriggerInvocationStatus,
   verifySignatureWithConfig,
@@ -73,7 +75,14 @@ export type TriggerWebhookParams = {
 };
 
 export type TriggerWebhookResult =
-  | { success: true; invocationId: string; conversationId: string }
+  | {
+      success: true;
+      invocations: Array<{
+        invocationId: string;
+        conversationId: string;
+        runAsUserId: string | null;
+      }>;
+    }
   | {
       success: false;
       error: string;
@@ -89,10 +98,11 @@ export async function processWebhook(params: TriggerWebhookParams): Promise<Trig
   const { tenantId, projectId, agentId, triggerId, resolvedRef, rawBody, honoContext } = params;
 
   // 1. Load and validate trigger
-  const trigger = await loadTrigger({ tenantId, projectId, agentId, triggerId, resolvedRef });
-  if (!trigger) {
+  const loadedTrigger = await loadTrigger({ tenantId, projectId, agentId, triggerId, resolvedRef });
+  if (!loadedTrigger) {
     return { success: false, error: `Trigger ${triggerId} not found`, status: 404 };
   }
+  const { trigger, runAsUserIds } = loadedTrigger;
 
   if (!trigger.enabled) {
     return { success: false, error: 'Trigger is disabled', status: 404 };
@@ -141,20 +151,54 @@ export async function processWebhook(params: TriggerWebhookParams): Promise<Trig
   const { messageParts, userMessageText } = buildMessage(trigger, transformedPayload, triggerId);
 
   // 8. Create invocation record and dispatch async execution
-  const { invocationId, conversationId } = await dispatchExecution({
-    tenantId,
-    projectId,
-    agentId,
-    triggerId,
-    resolvedRef,
-    payload,
-    transformedPayload,
-    messageParts,
-    userMessageText,
-    runAsUserId: trigger.runAsUserId ?? undefined,
-  });
+  const executionUsers =
+    runAsUserIds.length > 0 ? runAsUserIds : trigger.runAsUserId ? [trigger.runAsUserId] : [null];
 
-  return { success: true, invocationId, conversationId };
+  const batchId = executionUsers.length > 1 ? generateId() : undefined;
+
+  const invocations = (
+    await Promise.all(
+      executionUsers.map(async (runAsUserId, index) => {
+        try {
+          const { invocationId, conversationId } = await dispatchExecution({
+            tenantId,
+            projectId,
+            agentId,
+            triggerId,
+            resolvedRef,
+            payload,
+            transformedPayload,
+            messageParts,
+            userMessageText,
+            runAsUserId: runAsUserId ?? undefined,
+            batchId,
+            delayBeforeExecutionMs: (trigger.dispatchDelayMs ?? 0) * index,
+          });
+
+          return {
+            invocationId,
+            conversationId,
+            runAsUserId,
+          };
+        } catch (error) {
+          logger.error(
+            {
+              tenantId,
+              projectId,
+              agentId,
+              triggerId,
+              runAsUserId,
+              error: error instanceof Error ? error.message : String(error),
+            },
+            'Failed to dispatch trigger execution for user'
+          );
+          return null;
+        }
+      })
+    )
+  ).filter((invocation): invocation is NonNullable<typeof invocation> => invocation !== null);
+
+  return { success: true, invocations };
 }
 
 async function loadTrigger(params: {
@@ -167,10 +211,23 @@ async function loadTrigger(params: {
   const { tenantId, projectId, agentId, triggerId, resolvedRef } = params;
 
   return await withRef(manageDbPool, resolvedRef, (db) =>
-    getTriggerById(db)({
-      scopes: { tenantId, projectId, agentId },
-      triggerId,
-    })
+    Promise.all([
+      getTriggerById(db)({
+        scopes: { tenantId, projectId, agentId },
+        triggerId,
+      }),
+      getTriggerUsers(db)({
+        scopes: { tenantId, projectId, agentId },
+        triggerId,
+      }),
+    ]).then(([trigger, users]) =>
+      trigger
+        ? {
+            trigger,
+            runAsUserIds: users.map((user) => user.userId),
+          }
+        : undefined
+    )
   );
 }
 
@@ -505,6 +562,8 @@ export async function dispatchExecution(params: {
   messageParts: Part[];
   userMessageText: string;
   runAsUserId?: string;
+  batchId?: string;
+  delayBeforeExecutionMs?: number;
   forwardedHeaders?: Record<string, string>;
 }): Promise<{ invocationId: string; conversationId: string }> {
   const {
@@ -518,6 +577,8 @@ export async function dispatchExecution(params: {
     messageParts,
     userMessageText,
     runAsUserId,
+    batchId,
+    delayBeforeExecutionMs,
   } = params;
 
   const conversationId = getConversationId();
@@ -532,6 +593,8 @@ export async function dispatchExecution(params: {
     projectId,
     agentId,
     conversationId,
+    runAsUserId,
+    batchId,
     ref: resolvedRef,
     status: 'pending',
     requestPayload: payload,
@@ -550,20 +613,29 @@ export async function dispatchExecution(params: {
     { tenantId, projectId, agentId, triggerId, invocationId, conversationId, dispatchedAt },
     'Trigger execution dispatched and starting execution'
   );
-  const executionPromise = executeAgentAsync({
-    tenantId,
-    projectId,
-    agentId,
-    triggerId,
-    invocationId,
-    conversationId,
-    userMessage: userMessageText,
-    messageParts,
-    resolvedRef,
-    dispatchedAt,
-    runAsUserId,
-    forwardedHeaders: params.forwardedHeaders,
-  });
+
+  //Note: This is a best-effor implementation. If use-cases require a large amount of users to be executed, this should be replaced with a queue/workflow-backed design.
+  const executionPromise = (async () => {
+    if (delayBeforeExecutionMs && delayBeforeExecutionMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, delayBeforeExecutionMs));
+    }
+
+    return executeAgentAsync({
+      tenantId,
+      projectId,
+      agentId,
+      triggerId,
+      invocationId,
+      conversationId,
+      userMessage: userMessageText,
+      messageParts,
+      resolvedRef,
+      dispatchedAt,
+      runAsUserId,
+      batchId,
+      forwardedHeaders: params.forwardedHeaders,
+    });
+  })();
 
   // Attach error handling so failures are always logged and invocation status is updated to failed
   const safeExecutionPromise = executionPromise.catch(async (error) => {
@@ -630,6 +702,7 @@ export async function executeAgentAsync(
     resolvedRef: ResolvedRef;
     dispatchedAt?: number;
     runAsUserId?: string;
+    batchId?: string;
     forwardedHeaders?: Record<string, string>;
     invocationType?: 'trigger' | 'scheduled_trigger';
     datasetRunId?: string;
@@ -652,6 +725,7 @@ export async function executeAgentAsync(
     resolvedRef,
     dispatchedAt,
     runAsUserId,
+    batchId,
     messages,
     datasetRunId,
     forwardedHeaders,
@@ -685,7 +759,7 @@ export async function executeAgentAsync(
     'executeAgentAsync: started, loading project'
   );
 
-  if (dispatchDelayMs !== undefined && dispatchDelayMs > 5000) {
+  if (dispatchDelayMs !== undefined && dispatchDelayMs > maxScheduledTriggerDispatchDelayMs) {
     logger.warn(
       {
         tenantId,
@@ -859,6 +933,7 @@ export async function executeAgentAsync(
         'conversation.id': conversationId,
         'invocation.type': invocationType,
         ...(runAsUserId && { 'user.id': runAsUserId, 'trigger.run_as_user_id': runAsUserId }),
+        ...(batchId && { 'trigger.batch_id': batchId }),
       },
     },
     ctxWithBaggage,
@@ -880,6 +955,8 @@ export async function executeAgentAsync(
             'message.content': userMessage,
             'message.timestamp': new Date().toISOString(),
             'message.parts': JSON.stringify(messageParts),
+            ...(runAsUserId && { 'trigger.run_as_user_id': runAsUserId }),
+            ...(batchId && { 'trigger.batch_id': batchId }),
           },
         },
         otelContext.active() // Explicitly use current context with execute_async as parent
